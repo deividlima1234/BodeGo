@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:bodego/data/models/business_config.dart';
 import 'package:bodego/data/models/printer_config.dart';
 import 'package:bodego/data/models/sale_ticket.dart';
+import 'package:bodego/data/repositories/report_repository.dart';
 
 /// Generador de comprobantes en HTML de alta fidelidad estética y resolución vectorial,
 /// optimizado para impresión en impresoras de inyección de tinta (Epson EcoTank L7590, HP, Canon)
@@ -583,6 +584,92 @@ class HtmlReceiptGenerator {
       <div class="cut-scissors-text">&#9986; - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - &#9986;</div>
       <div class="cut-hint">CORTAR AQU&Iacute; (FIN DEL COMPROBANTE)</div>
     </div>
+  </div>
+</body>
+</html>
+''';
+  }
+
+  static String generateZReportHtml({
+    required ZReportTicket zReport,
+    required BusinessConfig businessConfig,
+    required PrinterConfig printerConfig,
+  }) {
+    final isHalfA4 = printerConfig.inkjetPaperFormat == 'half_a4_vertical';
+    final isFullA4 = printerConfig.inkjetPaperFormat == 'full_a4';
+    final isStrip80 = printerConfig.inkjetPaperFormat == 'strip_80mm';
+
+    final pageSizeCss = isHalfA4
+        ? 'size: 105mm 297mm; margin: 2.5mm;'
+        : isFullA4
+            ? 'size: 210mm 297mm; margin: 3.5mm;'
+            : 'size: 80mm auto; margin: 2mm;';
+
+    final containerWidthMm = isHalfA4 ? 98 : (isStrip80 ? 74 : 98);
+    final formattedDate = _formatDateTime(zReport.closureDate);
+    final diff = zReport.difference;
+    final isBalanced = diff.abs() < 0.01;
+    final resultText = isBalanced
+        ? 'RESULTADO: CUADRE EXACTO'
+        : (diff > 0 ? 'RESULTADO: SOBRANTE' : 'RESULTADO: FALTANTE');
+    final itemsStr = zReport.itemsSoldCount % 1 == 0
+        ? '${zReport.itemsSoldCount.toInt()}'
+        : zReport.itemsSoldCount.toStringAsFixed(2);
+
+    return '''
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Ticket Z</title>
+  <style>
+    @page { $pageSizeCss }
+    * { box-sizing: border-box; -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }
+    body { margin: 0; padding: 0; background: #fff; color: #1a1a1a; font-family: monospace; font-size: 11px; line-height: 1.3; }
+    .container { width: ${containerWidthMm}mm; max-width: ${containerWidthMm}mm; padding: 6px; ${isFullA4 ? 'border-right: 1.5px dashed #777; padding-right: 10px;' : ''} }
+    .center { text-align: center; }
+    .bold { font-weight: bold; }
+    .title { font-size: 15px; font-weight: bold; }
+    .badge { display: inline-block; background: #111; color: #fff; padding: 2px 8px; border-radius: 4px; font-weight: bold; margin-top: 4px; }
+    .divider { border-top: 1px dashed #444; margin: 8px 0; }
+    .row { display: flex; justify-content: space-between; margin: 2px 0; }
+    .result-box { border: 1.5px solid #111; padding: 6px 8px; margin-top: 8px; font-weight: bold; font-size: 12px; display: flex; justify-content: space-between; }
+    .sig { margin-top: 28px; text-align: center; }
+    .sig-line { width: 65%; margin: 0 auto 4px auto; border-top: 1px solid #222; }
+    .cut-guide { margin-top: 16px; border-top: 1px dashed #666; padding-top: 6px; text-align: center; font-size: 10px; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="center">
+      <div class="title">${_escapeHtml(zReport.businessName.toUpperCase())}</div>
+      <div class="badge">CIERRE DE TURNO / TICKET Z</div>
+    </div>
+    <div class="divider"></div>
+    <div class="row"><span>EMISIÓN:</span><span class="bold">$formattedDate</span></div>
+    <div class="row"><span>RESPONSABLE:</span><span class="bold">${_escapeHtml(zReport.cashierName)}</span></div>
+    <div class="divider"></div>
+    <div class="center bold">--- RESUMEN DE VENTAS ---</div>
+    <div class="row"><span>Ventas en Efectivo:</span><span>S/ ${zReport.cashSales.toStringAsFixed(2)}</span></div>
+    <div class="row"><span>Ventas al Fiado:</span><span>S/ ${zReport.creditSales.toStringAsFixed(2)}</span></div>
+    <div class="row bold"><span>TOTAL VENDIDO:</span><span>S/ ${zReport.totalSales.toStringAsFixed(2)}</span></div>
+    <div class="row"><span>Comprobantes:</span><span>${zReport.transactionCount} tickets</span></div>
+    <div class="row"><span>Productos:</span><span>$itemsStr ítems</span></div>
+    <div class="divider"></div>
+    <div class="center bold">--- ARQUEO DE EFECTIVO ---</div>
+    <div class="row"><span>Fondo Inicial:</span><span>S/ ${zReport.initialCash.toStringAsFixed(2)}</span></div>
+    <div class="row"><span>(+) Ingresos Efectivo:</span><span>+ S/ ${zReport.cashSales.toStringAsFixed(2)}</span></div>
+    <div class="row bold"><span>TOTAL ESPERADO:</span><span>S/ ${zReport.expectedCash.toStringAsFixed(2)}</span></div>
+    <div class="row bold"><span>DINERO CONTADO:</span><span>S/ ${zReport.countedCash.toStringAsFixed(2)}</span></div>
+    <div class="result-box"><span>$resultText</span><span>S/ ${diff.abs().toStringAsFixed(2)}</span></div>
+    <div class="sig">
+      <div class="sig-line"></div>
+      <div>Firma: ${_escapeHtml(zReport.cashierName)}</div>
+    </div>
+    <div class="divider"></div>
+    <div class="center bold">FIN DE TURNO - BODEGO POS</div>
+    ${businessConfig.showEddamCoreBranding ? '<div class="center" style="margin-top:4px;font-size:9px;">Tecnolog&iacute;a impulsada por EddamCore</div>' : ''}
+    <div class="cut-guide">&#9986; CORTAR AQU&Iacute; (FIN DEL COMPROBANTE)</div>
   </div>
 </body>
 </html>

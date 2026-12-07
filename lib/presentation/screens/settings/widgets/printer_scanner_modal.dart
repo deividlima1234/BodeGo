@@ -6,14 +6,24 @@ import 'package:bodego/data/repositories/printer_repository.dart';
 /// Modal profesional interactivo con detección de hardware REAL
 /// para descubrir, conectar y probar impresoras térmicas (Bluetooth, WiFi y USB OTG).
 class PrinterScannerModal extends StatefulWidget {
-  const PrinterScannerModal({super.key});
+  final String? initialConnectionType;
 
-  static Future<void> show(BuildContext context) {
+  const PrinterScannerModal({
+    super.key,
+    this.initialConnectionType,
+  });
+
+  static Future<void> show(
+    BuildContext context, {
+    String? initialConnectionType,
+  }) {
     return showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
-      builder: (ctx) => const PrinterScannerModal(),
+      builder: (ctx) => PrinterScannerModal(
+        initialConnectionType: initialConnectionType,
+      ),
     );
   }
 
@@ -26,9 +36,10 @@ class _PrinterScannerModalState extends State<PrinterScannerModal>
   final PrinterRepository _printerRepo = PrinterRepository();
 
   late final AnimationController _pulseController;
-  String _selectedConnectionType = 'bluetooth'; // 'bluetooth', 'wifi', 'usb'
+  String _selectedConnectionType = 'bluetooth'; // 'bluetooth', 'ble', 'wifi', 'usb'
   bool _isScanning = false;
   bool _isBluetoothEnabled = true;
+  bool _hasBlePermission = true;
   String? _connectingId;
   String? _connectedId;
 
@@ -65,7 +76,8 @@ class _PrinterScannerModalState extends State<PrinterScannerModal>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     // Al volver de los ajustes de Android, re-evaluar si el usuario encendió el Bluetooth
-    if (state == AppLifecycleState.resumed && _selectedConnectionType == 'bluetooth') {
+    if (state == AppLifecycleState.resumed &&
+        (_selectedConnectionType == 'bluetooth' || _selectedConnectionType == 'ble')) {
       _checkBluetoothStateAndScan();
     }
   }
@@ -75,7 +87,8 @@ class _PrinterScannerModalState extends State<PrinterScannerModal>
     if (mounted) {
       setState(() {
         _currentConfig = config;
-        _selectedConnectionType = config.connectionType;
+        _selectedConnectionType = widget.initialConnectionType ??
+            (config.isCatPrinter ? 'ble' : config.connectionType);
         if (config.connectionType == 'wifi' && config.deviceAddress.contains(':')) {
           final parts = config.deviceAddress.split(':');
           _wifiIpController.text = parts[0];
@@ -99,7 +112,7 @@ class _PrinterScannerModalState extends State<PrinterScannerModal>
   }
 
   Future<void> _startScan() async {
-    if (_selectedConnectionType == 'bluetooth') {
+    if (_selectedConnectionType == 'bluetooth' || _selectedConnectionType == 'ble') {
       final isEnabled = await _printerRepo.isBluetoothEnabled();
       if (!mounted) return;
       setState(() {
@@ -111,6 +124,22 @@ class _PrinterScannerModalState extends State<PrinterScannerModal>
           _discoveredPrinters = [];
         });
         return;
+      }
+
+      if (_selectedConnectionType == 'ble') {
+        var hasPerm = await _printerRepo.hasBlePermissions();
+        if (!hasPerm) {
+          hasPerm = await _printerRepo.requestBlePermissions();
+        }
+        if (!mounted) return;
+        setState(() => _hasBlePermission = hasPerm);
+        if (!hasPerm) {
+          setState(() {
+            _isScanning = false;
+            _discoveredPrinters = [];
+          });
+          return;
+        }
       }
     }
 
@@ -253,7 +282,9 @@ class _PrinterScannerModalState extends State<PrinterScannerModal>
             ),
             const SizedBox(height: 20),
             Text(
-              'Enviando comando ESC/POS real a ${_currentConfig!.deviceName}...',
+              _currentConfig!.isCatPrinter
+                  ? 'Renderizando mapa de bits 384px y enviando por BLE a ${_currentConfig!.deviceName}...'
+                  : 'Enviando comando ESC/POS real a ${_currentConfig!.deviceName}...',
               style: TextStyle(fontSize: 13, color: Colors.grey[700]),
               textAlign: TextAlign.center,
             ),
@@ -390,25 +421,31 @@ class _PrinterScannerModalState extends State<PrinterScannerModal>
 
           const SizedBox(height: 14),
 
-          // Selector de Conexión: Bluetooth, WiFi, USB
+          // Selector de Conexión: BT POS, Cat BLE, WiFi, USB
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 18),
             child: Row(
               children: [
                 _buildMediaTypePill(
-                  label: 'Bluetooth',
+                  label: 'BT POS',
                   icon: Icons.bluetooth_rounded,
                   type: 'bluetooth',
                 ),
-                const SizedBox(width: 8),
+                const SizedBox(width: 6),
                 _buildMediaTypePill(
-                  label: 'Red WiFi',
+                  label: 'Cat BLE',
+                  icon: Icons.bluetooth_connected_rounded,
+                  type: 'ble',
+                ),
+                const SizedBox(width: 6),
+                _buildMediaTypePill(
+                  label: 'WiFi',
                   icon: Icons.wifi_rounded,
                   type: 'wifi',
                 ),
-                const SizedBox(width: 8),
+                const SizedBox(width: 6),
                 _buildMediaTypePill(
-                  label: 'USB OTG',
+                  label: 'USB',
                   icon: Icons.usb_rounded,
                   type: 'usb',
                 ),
@@ -426,6 +463,8 @@ class _PrinterScannerModalState extends State<PrinterScannerModal>
               children: [
                 if (_selectedConnectionType == 'bluetooth')
                   _buildBluetoothContent(theme)
+                else if (_selectedConnectionType == 'ble')
+                  _buildBleContent(theme)
                 else if (_selectedConnectionType == 'wifi')
                   _buildWifiContent(theme)
                 else
@@ -691,6 +730,153 @@ class _PrinterScannerModalState extends State<PrinterScannerModal>
   }
 
   // ==========================================
+  // VISTA BLE REAL (CAT PRINTER: SC03h, GB01, GB02, GT01)
+  // ==========================================
+  Widget _buildBleContent(ThemeData theme) {
+    if (!_isBluetoothEnabled) {
+      return _buildBluetoothContent(theme);
+    }
+
+    if (!_hasBlePermission) {
+      return Container(
+        padding: const EdgeInsets.all(18),
+        decoration: BoxDecoration(
+          color: Colors.deepPurple.withOpacity(0.08),
+          borderRadius: BorderRadius.circular(16),
+          border: Border.all(color: Colors.deepPurple.withOpacity(0.35)),
+        ),
+        child: Column(
+          children: [
+            const Icon(Icons.security_rounded, color: Colors.deepPurple, size: 42),
+            const SizedBox(height: 12),
+            const Text(
+              'Permiso BLE Requerido',
+              style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15),
+            ),
+            const SizedBox(height: 4),
+            Text(
+              'Android requiere permiso para escanear y conectar impresoras Bluetooth Low Energy cercanas (SC03h, GB01, GB02, GT01).',
+              style: TextStyle(fontSize: 11.5, color: Colors.grey[700]),
+              textAlign: TextAlign.center,
+            ),
+            const SizedBox(height: 14),
+            SizedBox(
+              width: double.infinity,
+              child: ElevatedButton.icon(
+                onPressed: _startScan,
+                icon: const Icon(Icons.verified_user_rounded, size: 18),
+                label: const Text('Conceder Permiso y Escanear'),
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: Colors.deepPurple,
+                  foregroundColor: Colors.white,
+                ),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Center(
+          child: Stack(
+            alignment: Alignment.center,
+            children: [
+              CustomPaint(
+                size: const Size(140, 140),
+                painter: _RadarPulsePainter(
+                  animation: _pulseController,
+                  color: Colors.deepPurple,
+                  isScanning: _isScanning,
+                ),
+              ),
+              Container(
+                width: 54,
+                height: 54,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: Colors.deepPurple,
+                  boxShadow: [
+                    BoxShadow(
+                      color: Colors.deepPurple.withOpacity(0.38),
+                      blurRadius: 16,
+                      spreadRadius: 2,
+                    ),
+                  ],
+                ),
+                child: const Icon(
+                  Icons.bluetooth_connected_rounded,
+                  color: Colors.white,
+                  size: 28,
+                ),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 10),
+        Center(
+          child: Column(
+            children: [
+              Text(
+                _isScanning
+                    ? 'Buscando Cat Printers BLE cercanas...'
+                    : '${_discoveredPrinters.length} dispositivos BLE detectados',
+                style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
+              ),
+              const SizedBox(height: 3),
+              Text(
+                _isScanning
+                    ? 'Enciende tu impresora (SC03h / GB01 / GB02 / GT01)'
+                    : 'Conecta directo por BLE sin ingresar PIN en Android',
+                style: TextStyle(fontSize: 11, color: Colors.grey[600]),
+                textAlign: TextAlign.center,
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 12),
+        SizedBox(
+          width: double.infinity,
+          child: OutlinedButton.icon(
+            onPressed: _isScanning ? null : _startScan,
+            icon: const Icon(Icons.refresh_rounded, size: 16),
+            label: const Text('Volver a Escanear BLE', style: TextStyle(fontSize: 11.5)),
+          ),
+        ),
+        const SizedBox(height: 12),
+        if (_discoveredPrinters.isEmpty && !_isScanning)
+          Container(
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(
+              color: theme.scaffoldBackgroundColor,
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: Colors.grey.withOpacity(0.2)),
+            ),
+            child: Column(
+              children: [
+                Icon(Icons.print_disabled_rounded, size: 36, color: Colors.grey[400]),
+                const SizedBox(height: 8),
+                const Text(
+                  'No se detectaron impresoras BLE',
+                  style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  '1. Mantén presionado el botón de encendido hasta que la luz quede fija.\n2. Asegúrate de que no esté conectada al mismo tiempo a otra app (como Fun Print / WalkPrint).\n3. Si usas Android 11 o inferior, activa también la Ubicación (GPS) del teléfono.',
+                  style: TextStyle(fontSize: 11, color: Colors.grey[600]),
+                ),
+              ],
+            ),
+          )
+        else
+          ..._discoveredPrinters.map((printer) => _buildPrinterTile(printer, theme)),
+      ],
+    );
+  }
+
+  // ==========================================
   // VISTA RED WIFI REAL
   // ==========================================
   Widget _buildWifiContent(ThemeData theme) {
@@ -881,7 +1067,19 @@ class _PrinterScannerModalState extends State<PrinterScannerModal>
                         ),
                       ),
                       const SizedBox(width: 6),
-                      if (printer.isPaired)
+                      if (printer.isCatPrinter)
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1.5),
+                          decoration: BoxDecoration(
+                            color: Colors.deepPurple.withOpacity(0.14),
+                            borderRadius: BorderRadius.circular(4),
+                          ),
+                          child: const Text(
+                            'Cat BLE',
+                            style: TextStyle(fontSize: 8.5, fontWeight: FontWeight.bold, color: Colors.deepPurple),
+                          ),
+                        )
+                      else if (printer.isPaired)
                         Container(
                           padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1.5),
                           decoration: BoxDecoration(

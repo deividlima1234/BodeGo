@@ -212,22 +212,28 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   Future<void> _handleTestPrint() async {
     HapticFeedback.heavyImpact();
-    await _printerRepo.printTestTicket(_printerConfig);
+    final ok = await _printerRepo.printTestTicket(_printerConfig);
     if (mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Row(
             children: [
-              const Icon(Icons.print_rounded, color: Colors.white, size: 20),
+              Icon(ok ? Icons.print_rounded : Icons.error_outline_rounded, color: Colors.white, size: 20),
               const SizedBox(width: 10),
               Expanded(
-                child: Text(_printerConfig.isInkjet
-                    ? '¡Enviando comprobante al servicio de impresión Android!'
-                    : '¡Ticket de prueba enviado a la impresora con éxito!'),
+                child: Text(
+                  !ok
+                      ? 'No se pudo enviar el ticket de prueba. Revisa la conexión de tu impresora.'
+                      : (_printerConfig.isInkjet
+                          ? '¡Enviando comprobante al servicio de impresión Android!'
+                          : (_printerConfig.isCatPrinter
+                              ? '¡Ticket de prueba enviado por BLE a ${_printerConfig.deviceName}!'
+                              : '¡Ticket de prueba enviado a la impresora con éxito!')),
+                ),
               ),
             ],
           ),
-          backgroundColor: Colors.green[800],
+          backgroundColor: ok ? Colors.green[800] : Colors.red[800],
           behavior: SnackBarBehavior.floating,
           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
           duration: const Duration(seconds: 2),
@@ -836,19 +842,21 @@ class _SettingsScreenState extends State<SettingsScreen> {
             _buildCollapsibleSection(
               id: 'printer',
               title: 'Impresoras y Dispositivos de Emisión',
-              subtitle: 'Térmica POS o Inyección de Tinta (Epson, HP, Canon)',
+              subtitle: 'Térmica POS, Cat Printer BLE o Inyección de Tinta',
               icon: Icons.print_rounded,
               badgeText: _printerConfig.isInkjet
                   ? (_printerConfig.inkjetPaperFormat == 'half_a4_vertical'
                       ? 'Tinta (Media Hoja A4)'
                       : (_printerConfig.inkjetPaperFormat == 'full_a4' ? 'Tinta (A4)' : 'Tinta (80mm)'))
-                  : (_printerConfig.isConnected
-                      ? 'Térmica (${_printerConfig.paperWidthMm}mm)'
-                      : 'Sin vincular'),
+                  : (_printerConfig.isCatPrinter
+                      ? (_printerConfig.isConnected ? 'Cat Printer BLE' : 'BLE sin vincular')
+                      : (_printerConfig.isConnected
+                          ? 'Térmica (${_printerConfig.paperWidthMm}mm)'
+                          : 'Sin vincular')),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  // Selector de Tecnología de Impresora
+                  // Selector de Tecnología de Impresora (3 modos)
                   const Text(
                     'Tecnología de Impresión',
                     style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
@@ -860,64 +868,130 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         child: InkWell(
                           onTap: () {
                             HapticFeedback.selectionClick();
-                            setState(() {
-                              _printerConfig = _printerConfig.copyWith(printerType: 'thermal');
-                            });
+                            final updated = _printerConfig.copyWith(
+                              printerType: 'thermal',
+                              connectionType: _printerConfig.connectionType == 'ble'
+                                  ? 'bluetooth'
+                                  : _printerConfig.connectionType,
+                            );
+                            setState(() => _printerConfig = updated);
+                            _printerRepo.saveConfig(updated);
                           },
                           borderRadius: BorderRadius.circular(12),
                           child: Container(
-                            padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 8),
+                            padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 6),
                             decoration: BoxDecoration(
-                              color: !_printerConfig.isInkjet
+                              color: _printerConfig.isThermal
                                   ? theme.colorScheme.primary.withOpacity(0.12)
                                   : theme.scaffoldBackgroundColor,
                               borderRadius: BorderRadius.circular(12),
                               border: Border.all(
-                                color: !_printerConfig.isInkjet
+                                color: _printerConfig.isThermal
                                     ? theme.colorScheme.primary
                                     : Colors.grey.withOpacity(0.25),
-                                width: !_printerConfig.isInkjet ? 2 : 1,
+                                width: _printerConfig.isThermal ? 2 : 1,
                               ),
                             ),
                             child: Column(
                               children: [
                                 Icon(
                                   Icons.receipt_long_rounded,
-                                  color: !_printerConfig.isInkjet ? theme.colorScheme.primary : Colors.grey,
-                                  size: 26,
+                                  color: _printerConfig.isThermal ? theme.colorScheme.primary : Colors.grey,
+                                  size: 24,
                                 ),
                                 const SizedBox(height: 4),
                                 Text(
                                   'Térmica POS',
                                   style: TextStyle(
                                     fontWeight: FontWeight.bold,
-                                    fontSize: 12,
-                                    color: !_printerConfig.isInkjet ? theme.colorScheme.primary : null,
+                                    fontSize: 11.5,
+                                    color: _printerConfig.isThermal ? theme.colorScheme.primary : null,
                                   ),
+                                  textAlign: TextAlign.center,
                                 ),
                                 const SizedBox(height: 2),
                                 Text(
-                                  '58 / 80mm Bluetooth / Red',
-                                  style: TextStyle(fontSize: 9.5, color: Colors.grey[600]),
+                                  'ESC/POS 58/80mm',
+                                  style: TextStyle(fontSize: 9, color: Colors.grey[600]),
                                   textAlign: TextAlign.center,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
                                 ),
                               ],
                             ),
                           ),
                         ),
                       ),
-                      const SizedBox(width: 10),
+                      const SizedBox(width: 8),
                       Expanded(
                         child: InkWell(
                           onTap: () {
                             HapticFeedback.selectionClick();
-                            setState(() {
-                              _printerConfig = _printerConfig.copyWith(printerType: 'inkjet_system');
-                            });
+                            final updated = _printerConfig.copyWith(
+                              printerType: 'cat_printer',
+                              connectionType: 'ble',
+                              paperWidthMm: 58,
+                            );
+                            setState(() => _printerConfig = updated);
+                            _printerRepo.saveConfig(updated);
                           },
                           borderRadius: BorderRadius.circular(12),
                           child: Container(
-                            padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 8),
+                            padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 6),
+                            decoration: BoxDecoration(
+                              color: _printerConfig.isCatPrinter
+                                  ? Colors.deepPurple.withOpacity(0.12)
+                                  : theme.scaffoldBackgroundColor,
+                              borderRadius: BorderRadius.circular(12),
+                              border: Border.all(
+                                color: _printerConfig.isCatPrinter
+                                    ? Colors.deepPurple
+                                    : Colors.grey.withOpacity(0.25),
+                                width: _printerConfig.isCatPrinter ? 2 : 1,
+                              ),
+                            ),
+                            child: Column(
+                              children: [
+                                Icon(
+                                  Icons.bluetooth_connected_rounded,
+                                  color: _printerConfig.isCatPrinter ? Colors.deepPurple : Colors.grey,
+                                  size: 24,
+                                ),
+                                const SizedBox(height: 4),
+                                Text(
+                                  'Cat Printer',
+                                  style: TextStyle(
+                                    fontWeight: FontWeight.bold,
+                                    fontSize: 11.5,
+                                    color: _printerConfig.isCatPrinter ? Colors.deepPurple : null,
+                                  ),
+                                  textAlign: TextAlign.center,
+                                ),
+                                const SizedBox(height: 2),
+                                Text(
+                                  'BLE Bitmap 58mm',
+                                  style: TextStyle(fontSize: 9, color: Colors.grey[600]),
+                                  textAlign: TextAlign.center,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: InkWell(
+                          onTap: () {
+                            HapticFeedback.selectionClick();
+                            final updated = _printerConfig.copyWith(printerType: 'inkjet_system');
+                            setState(() => _printerConfig = updated);
+                            _printerRepo.saveConfig(updated);
+                          },
+                          borderRadius: BorderRadius.circular(12),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 6),
                             decoration: BoxDecoration(
                               color: _printerConfig.isInkjet
                                   ? theme.colorScheme.primary.withOpacity(0.12)
@@ -935,22 +1009,25 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                 Icon(
                                   Icons.print_rounded,
                                   color: _printerConfig.isInkjet ? theme.colorScheme.primary : Colors.grey,
-                                  size: 26,
+                                  size: 24,
                                 ),
                                 const SizedBox(height: 4),
                                 Text(
-                                  'Inyección de Tinta',
+                                  'Inyección Tinta',
                                   style: TextStyle(
                                     fontWeight: FontWeight.bold,
-                                    fontSize: 12,
+                                    fontSize: 11.5,
                                     color: _printerConfig.isInkjet ? theme.colorScheme.primary : null,
                                   ),
+                                  textAlign: TextAlign.center,
                                 ),
                                 const SizedBox(height: 2),
                                 Text(
-                                  'Epson, HP, Canon (A4/Tiras)',
-                                  style: TextStyle(fontSize: 9.5, color: Colors.grey[600]),
+                                  'Epson / Canon A4',
+                                  style: TextStyle(fontSize: 9, color: Colors.grey[600]),
                                   textAlign: TextAlign.center,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
                                 ),
                               ],
                             ),
@@ -1295,6 +1372,168 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                 ],
                               ),
                             ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ] else if (_printerConfig.isCatPrinter) ...[
+                    // Panel de Mini Impresora Térmica BLE ("Cat Printer": SC03h, GB01, GB02, GT01)
+                    Container(
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(
+                        color: Colors.deepPurple.withOpacity(0.07),
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(color: Colors.deepPurple.withOpacity(0.35)),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          if (_printerConfig.isConnected && _printerConfig.connectionType == 'ble') ...[
+                            Row(
+                              children: [
+                                Container(
+                                  padding: const EdgeInsets.all(8),
+                                  decoration: BoxDecoration(
+                                    color: Colors.deepPurple.withOpacity(0.15),
+                                    shape: BoxShape.circle,
+                                  ),
+                                  child: const Icon(
+                                    Icons.bluetooth_connected_rounded,
+                                    color: Colors.deepPurple,
+                                    size: 22,
+                                  ),
+                                ),
+                                const SizedBox(width: 10),
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        _printerConfig.deviceName,
+                                        style: const TextStyle(
+                                          fontWeight: FontWeight.bold,
+                                          fontSize: 13.5,
+                                        ),
+                                      ),
+                                      const SizedBox(height: 2),
+                                      Text(
+                                        'BLE Mapa de Bits 384px • ${_printerConfig.deviceAddress}',
+                                        style: TextStyle(
+                                          fontFamily: 'monospace',
+                                          fontSize: 10.5,
+                                          color: Colors.grey[700],
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                IconButton(
+                                  icon: const Icon(Icons.link_off_rounded, color: Colors.redAccent, size: 20),
+                                  tooltip: 'Desvincular Cat Printer',
+                                  onPressed: () async {
+                                    await _printerRepo.disconnectPrinter();
+                                  },
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 10),
+                            Row(
+                              children: [
+                                Expanded(
+                                  child: OutlinedButton.icon(
+                                    onPressed: _handleTestPrint,
+                                    icon: const Icon(Icons.print_rounded, size: 14),
+                                    label: const Text('Probar Impresión', style: TextStyle(fontSize: 11)),
+                                    style: OutlinedButton.styleFrom(
+                                      visualDensity: VisualDensity.compact,
+                                      padding: const EdgeInsets.symmetric(vertical: 6),
+                                      side: const BorderSide(color: Colors.deepPurple),
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: ElevatedButton.icon(
+                                    onPressed: () => PrinterScannerModal.show(context, initialConnectionType: 'ble'),
+                                    icon: const Icon(Icons.sync_rounded, size: 14),
+                                    label: const Text('Cambiar Equipo', style: TextStyle(fontSize: 11)),
+                                    style: ElevatedButton.styleFrom(
+                                      visualDensity: VisualDensity.compact,
+                                      padding: const EdgeInsets.symmetric(vertical: 6),
+                                      backgroundColor: Colors.deepPurple,
+                                      foregroundColor: Colors.white,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ] else ...[
+                            const Row(
+                              children: [
+                                Icon(Icons.bluetooth_searching_rounded, color: Colors.deepPurple, size: 22),
+                                SizedBox(width: 8),
+                                Expanded(
+                                  child: Text(
+                                    'Conecta tu Mini Impresora BLE (SC03h / GB01 / GB02 / GT01)',
+                                    style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12.5),
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 4),
+                            Text(
+                              'No requiere emparejamiento previo con PIN en Android. Enciende tu impresora y escanéala directamente por BLE.',
+                              style: TextStyle(fontSize: 11, color: Colors.grey[700]),
+                            ),
+                            const SizedBox(height: 10),
+                            SizedBox(
+                              width: double.infinity,
+                              child: ElevatedButton.icon(
+                                onPressed: () => PrinterScannerModal.show(context, initialConnectionType: 'ble'),
+                                icon: const Icon(Icons.radar_rounded, size: 18),
+                                label: const Text('Escanear Cat Printer BLE'),
+                                style: ElevatedButton.styleFrom(
+                                  backgroundColor: Colors.deepPurple,
+                                  foregroundColor: Colors.white,
+                                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                                  padding: const EdgeInsets.symmetric(vertical: 11),
+                                ),
+                              ),
+                            ),
+                          ],
+                          const SizedBox(height: 12),
+                          const Divider(),
+                          const SizedBox(height: 6),
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            children: [
+                              const Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text('Densidad Térmica (Contraste)', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12)),
+                                    Text('Ajusta la intensidad del cabezal en papel 58mm', style: TextStyle(fontSize: 10.5, color: Colors.grey)),
+                                  ],
+                                ),
+                              ),
+                              SegmentedButton<String>(
+                                style: SegmentedButton.styleFrom(
+                                  visualDensity: VisualDensity.compact,
+                                  padding: const EdgeInsets.symmetric(horizontal: 6),
+                                ),
+                                segments: const [
+                                  ButtonSegment<String>(value: 'light', label: Text('Suave', style: TextStyle(fontSize: 11))),
+                                  ButtonSegment<String>(value: 'medium', label: Text('Normal', style: TextStyle(fontSize: 11))),
+                                  ButtonSegment<String>(value: 'dark', label: Text('Fuerte', style: TextStyle(fontSize: 11))),
+                                ],
+                                selected: {_printerConfig.catPrinterEnergy},
+                                onSelectionChanged: (selection) {
+                                  final updated = _printerConfig.copyWith(catPrinterEnergy: selection.first);
+                                  setState(() => _printerConfig = updated);
+                                  _printerRepo.saveConfig(updated);
+                                },
+                              ),
+                            ],
                           ),
                         ],
                       ),

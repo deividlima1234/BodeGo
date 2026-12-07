@@ -6,6 +6,7 @@ import 'package:bodego/core/services/pwg_raster_encoder.dart';
 import 'package:bodego/data/models/business_config.dart';
 import 'package:bodego/data/models/printer_config.dart';
 import 'package:bodego/data/models/sale_ticket.dart';
+import 'package:bodego/data/repositories/report_repository.dart';
 
 /// Renderizador de Comprobantes de Venta a Canvas y Mapa de Bits de Alta Resolución (300 DPI).
 /// Dibuja el ticket de forma idéntica al modal de la app para su posterior codificación a PWG-Raster.
@@ -522,6 +523,316 @@ class TicketCanvasRenderer {
     );
 
     return pwgBytes;
+  }
+
+  /// Renderiza un Cierre de Turno (Ticket Z) y lo codifica a PWG-Raster (300 DPI)
+  /// para impresión directa por IPP sin ventanas.
+  static Future<Uint8List> renderZReportToPwg({
+    required ZReportTicket zReport,
+    required BusinessConfig businessConfig,
+    required PrinterConfig printerConfig,
+    int dpi = 300,
+  }) async {
+    const int pagePixelWidth = 2480;
+    const int pagePixelHeight = 3508;
+
+    final String paperFormat = printerConfig.inkjetPaperFormat;
+    final double leftMargin;
+    final double rightMargin;
+    final double centerX;
+    final bool isCenteredSheet;
+
+    if (paperFormat == 'half_a4_vertical') {
+      isCenteredSheet = true;
+      const double sheetWidth = 1240.0;
+      const double sheetLeft = (pagePixelWidth - sheetWidth) / 2;
+      leftMargin = sheetLeft + 50.0;
+      rightMargin = sheetLeft + sheetWidth - 50.0;
+      centerX = 1240.0;
+    } else if (paperFormat == 'continuous_strip_80mm' || paperFormat == 'strip_80mm') {
+      isCenteredSheet = true;
+      const double stripWidth = 945.0;
+      const double sheetLeft = (pagePixelWidth - stripWidth) / 2;
+      leftMargin = sheetLeft + 40.0;
+      rightMargin = sheetLeft + stripWidth - 40.0;
+      centerX = 1240.0;
+    } else {
+      isCenteredSheet = false;
+      leftMargin = 60.0;
+      rightMargin = 1180.0;
+      centerX = 620.0;
+    }
+
+    final double contentWidth = rightMargin - leftMargin;
+    final recorder = ui.PictureRecorder();
+    final canvas = Canvas(
+      recorder,
+      Rect.fromLTWH(0, 0, pagePixelWidth.toDouble(), pagePixelHeight.toDouble()),
+    );
+
+    canvas.drawRect(
+      Rect.fromLTWH(0, 0, pagePixelWidth.toDouble(), pagePixelHeight.toDouble()),
+      Paint()..color = Colors.white,
+    );
+
+    double currentY = 90.0;
+
+    currentY = _drawCenteredText(
+      canvas: canvas,
+      text: zReport.businessName.toUpperCase(),
+      fontSize: 52.0,
+      fontWeight: FontWeight.bold,
+      centerX: centerX,
+      topY: currentY,
+      maxWidth: contentWidth,
+    );
+    currentY += 14.0;
+
+    currentY = _drawCenteredText(
+      canvas: canvas,
+      text: 'CIERRE DE TURNO / TICKET Z',
+      fontSize: 36.0,
+      fontWeight: FontWeight.w900,
+      centerX: centerX,
+      topY: currentY,
+      maxWidth: contentWidth,
+    );
+    currentY += 26.0;
+
+    _drawDashedHorizontalLine(canvas, leftMargin, rightMargin, currentY);
+    currentY += 26.0;
+
+    final dt = zReport.closureDate;
+    final dateStr =
+        '${dt.day.toString().padLeft(2, '0')}/${dt.month.toString().padLeft(2, '0')}/${dt.year} ${dt.hour.toString().padLeft(2, '0')}:${dt.minute.toString().padLeft(2, '0')}';
+
+    currentY = _drawTwoColumnRow(
+      canvas: canvas,
+      leftText: 'EMISIÓN:',
+      rightText: dateStr,
+      fontSize: 33.0,
+      leftX: leftMargin,
+      rightX: rightMargin,
+      topY: currentY,
+      rightBold: true,
+    );
+    currentY += 14.0;
+
+    currentY = _drawTwoColumnRow(
+      canvas: canvas,
+      leftText: 'RESPONSABLE:',
+      rightText: zReport.cashierName,
+      fontSize: 33.0,
+      leftX: leftMargin,
+      rightX: rightMargin,
+      topY: currentY,
+      rightBold: true,
+    );
+    currentY += 26.0;
+
+    _drawDashedHorizontalLine(canvas, leftMargin, rightMargin, currentY);
+    currentY += 26.0;
+
+    currentY = _drawCenteredText(
+      canvas: canvas,
+      text: '--- RESUMEN DE VENTAS ---',
+      fontSize: 33.0,
+      fontWeight: FontWeight.bold,
+      centerX: centerX,
+      topY: currentY,
+      maxWidth: contentWidth,
+    );
+    currentY += 18.0;
+
+    currentY = _drawTwoColumnRow(
+      canvas: canvas,
+      leftText: 'Ventas en Efectivo:',
+      rightText: 'S/ ${zReport.cashSales.toStringAsFixed(2)}',
+      fontSize: 33.0,
+      leftX: leftMargin,
+      rightX: rightMargin,
+      topY: currentY,
+    );
+    currentY += 12.0;
+
+    currentY = _drawTwoColumnRow(
+      canvas: canvas,
+      leftText: 'Ventas al Fiado:',
+      rightText: 'S/ ${zReport.creditSales.toStringAsFixed(2)}',
+      fontSize: 33.0,
+      leftX: leftMargin,
+      rightX: rightMargin,
+      topY: currentY,
+    );
+    currentY += 14.0;
+
+    currentY = _drawTwoColumnRow(
+      canvas: canvas,
+      leftText: 'TOTAL VENDIDO:',
+      rightText: 'S/ ${zReport.totalSales.toStringAsFixed(2)}',
+      fontSize: 38.0,
+      leftX: leftMargin,
+      rightX: rightMargin,
+      topY: currentY,
+      rightBold: true,
+    );
+    currentY += 14.0;
+
+    currentY = _drawTwoColumnRow(
+      canvas: canvas,
+      leftText: 'Comprobantes emitidos:',
+      rightText: '${zReport.transactionCount} tickets',
+      fontSize: 32.0,
+      leftX: leftMargin,
+      rightX: rightMargin,
+      topY: currentY,
+    );
+    currentY += 12.0;
+
+    final itemsStr = zReport.itemsSoldCount % 1 == 0
+        ? '${zReport.itemsSoldCount.toInt()}'
+        : zReport.itemsSoldCount.toStringAsFixed(2);
+    currentY = _drawTwoColumnRow(
+      canvas: canvas,
+      leftText: 'Productos despachados:',
+      rightText: '$itemsStr ítems',
+      fontSize: 32.0,
+      leftX: leftMargin,
+      rightX: rightMargin,
+      topY: currentY,
+    );
+    currentY += 26.0;
+
+    _drawDashedHorizontalLine(canvas, leftMargin, rightMargin, currentY);
+    currentY += 26.0;
+
+    currentY = _drawCenteredText(
+      canvas: canvas,
+      text: '--- ARQUEO DE EFECTIVO ---',
+      fontSize: 33.0,
+      fontWeight: FontWeight.bold,
+      centerX: centerX,
+      topY: currentY,
+      maxWidth: contentWidth,
+    );
+    currentY += 18.0;
+
+    currentY = _drawTwoColumnRow(
+      canvas: canvas,
+      leftText: 'Fondo Inicial:',
+      rightText: 'S/ ${zReport.initialCash.toStringAsFixed(2)}',
+      fontSize: 33.0,
+      leftX: leftMargin,
+      rightX: rightMargin,
+      topY: currentY,
+    );
+    currentY += 12.0;
+
+    currentY = _drawTwoColumnRow(
+      canvas: canvas,
+      leftText: '(+) Ingresos Efectivo:',
+      rightText: '+ S/ ${zReport.cashSales.toStringAsFixed(2)}',
+      fontSize: 33.0,
+      leftX: leftMargin,
+      rightX: rightMargin,
+      topY: currentY,
+    );
+    currentY += 14.0;
+
+    currentY = _drawTwoColumnRow(
+      canvas: canvas,
+      leftText: 'TOTAL ESPERADO:',
+      rightText: 'S/ ${zReport.expectedCash.toStringAsFixed(2)}',
+      fontSize: 37.0,
+      leftX: leftMargin,
+      rightX: rightMargin,
+      topY: currentY,
+      rightBold: true,
+    );
+    currentY += 12.0;
+
+    currentY = _drawTwoColumnRow(
+      canvas: canvas,
+      leftText: 'DINERO CONTADO:',
+      rightText: 'S/ ${zReport.countedCash.toStringAsFixed(2)}',
+      fontSize: 37.0,
+      leftX: leftMargin,
+      rightX: rightMargin,
+      topY: currentY,
+      rightBold: true,
+    );
+    currentY += 26.0;
+
+    final diff = zReport.difference;
+    final isBalanced = diff.abs() < 0.01;
+    final resLabel = isBalanced
+        ? 'RESULTADO: CUADRE EXACTO'
+        : (diff > 0 ? 'RESULTADO: SOBRANTE' : 'RESULTADO: FALTANTE');
+
+    currentY = _drawTwoColumnRow(
+      canvas: canvas,
+      leftText: resLabel,
+      rightText: 'S/ ${diff.abs().toStringAsFixed(2)}',
+      fontSize: 38.0,
+      leftX: leftMargin,
+      rightX: rightMargin,
+      topY: currentY,
+      rightBold: true,
+    );
+    currentY += 36.0;
+
+    _drawDashedHorizontalLine(canvas, leftMargin, rightMargin, currentY);
+    currentY += 70.0;
+
+    canvas.drawLine(
+      Offset(centerX - 240.0, currentY),
+      Offset(centerX + 240.0, currentY),
+      Paint()
+        ..color = Colors.black
+        ..strokeWidth = 3.0,
+    );
+    currentY += 14.0;
+    currentY = _drawCenteredText(
+      canvas: canvas,
+      text: 'Firma: ${zReport.cashierName}',
+      fontSize: 30.0,
+      fontWeight: FontWeight.w500,
+      centerX: centerX,
+      topY: currentY,
+      maxWidth: contentWidth,
+    );
+    currentY += 28.0;
+
+    if (businessConfig.showEddamCoreBranding) {
+      currentY = _drawBranding(
+        canvas: canvas,
+        centerX: centerX,
+        topY: currentY,
+      );
+      currentY += 40.0;
+    }
+
+    _drawCutLineHorizontal(canvas, leftMargin, rightMargin, currentY);
+    if (!isCenteredSheet) {
+      _drawCutLineVertical(canvas, 1240.0, 40.0, pagePixelHeight.toDouble() - 40.0);
+    }
+
+    final picture = recorder.endRecording();
+    final image = await picture.toImage(pagePixelWidth, pagePixelHeight);
+    final byteData = await image.toByteData(format: ui.ImageByteFormat.rawRgba);
+
+    if (byteData == null) {
+      throw Exception('Fallo al extraer buffer RGBA del Ticket Z');
+    }
+
+    return PwgRasterEncoder.encodeRgba(
+      rgbaBytes: byteData.buffer.asUint8List(),
+      width: pagePixelWidth,
+      height: pagePixelHeight,
+      dpi: dpi,
+      pageSizeName: 'iso_a4_210x297mm',
+      colorSpace: PwgColorSpace.srgb8,
+    );
   }
 
   // ==========================================

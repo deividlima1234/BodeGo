@@ -1,13 +1,13 @@
 {
-  "latest_version": "2.0.2",
-  "build_number": 10,
-  "download_url": "https://github.com/deividlima1234/BodeGo/releases/download/v2.0.2/bodego-v2.0.2.apk",
+  "latest_version": "2.0.3",
+  "build_number": 11,
+  "download_url": "https://github.com/deividlima1234/BodeGo/releases/download/v2.0.3/bodego-v2.0.3.apk",
   "release_notes": [
-    "Sincronización Bidireccional de Tickets: Descarga y reflejo automático de ventas en segundo plano entre múltiples terminales.",
-    "Correlativo Único Multidispositivo: Algoritmo de cálculo por valor máximo para evitar duplicidad de comprobantes (TKT-0001).",
-    "Historial Reactivo en Vivo: Actualización automática en pantalla al emitirse ventas en otros dispositivos."
+    "Soporte de Impresión BLE: Integración nativa para impresoras térmicas portátiles (Cat Printer / Bluetooth LE).",
+    "Renderizado de Bitmap Optimizado: Nueva lógica de canvas y bitmap para tickets de alta claridad y rápido envío.",
+    "Escáner y Configuración Mejorada: Modal de escaneo e interfaz de ajustes de impresora optimizada."
   ],
   "is_mandatory": false,
   "min_supported_version": "1.0.0",
-  "published_at": "2026-11-22"
+  "published_at": "2026-12-06"
 }

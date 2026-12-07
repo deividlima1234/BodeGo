@@ -23,6 +23,7 @@ import android.webkit.WebViewClient
 import androidx.core.content.FileProvider
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
 import java.util.UUID
@@ -33,10 +34,13 @@ class MainActivity: FlutterActivity() {
     private val NATIVE_PRINTER_CHANNEL = "com.eddamcore.bodego/native_printer"
     private val BLUETOOTH_CHANNEL = "com.eddamcore.bodego/bluetooth_pos"
     private val USB_CHANNEL = "com.eddamcore.bodego/usb_pos"
+    private val CAT_BLE_CHANNEL = "com.eddamcore.bodego/cat_printer_ble"
+    private val CAT_BLE_EVENTS_CHANNEL = "com.eddamcore.bodego/cat_printer_events"
 
     private var toneGenerator: ToneGenerator? = null
     private var discoveryReceiver: BroadcastReceiver? = null
     private val discoveredDevicesList = mutableListOf<Map<String, Any>>()
+    private var catPrinterBleManager: CatPrinterBleManager? = null
 
     private fun getBluetoothAdapter(): BluetoothAdapter? {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
@@ -442,11 +446,65 @@ class MainActivity: FlutterActivity() {
                 else -> result.notImplemented()
             }
         }
+
+        // 6. Canal nativo BLE para Mini Impresoras Térmicas "Cat Printer" (SC03h, GB01, GB02, GT01)
+        val bleManager = CatPrinterBleManager(this).also { catPrinterBleManager = it }
+
+        EventChannel(flutterEngine.dartExecutor.binaryMessenger, CAT_BLE_EVENTS_CHANNEL).setStreamHandler(
+            object : EventChannel.StreamHandler {
+                override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+                    bleManager.setEventSink(events)
+                }
+
+                override fun onCancel(arguments: Any?) {
+                    bleManager.setEventSink(null)
+                }
+            }
+        )
+
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CAT_BLE_CHANNEL).setMethodCallHandler { call, result ->
+            when (call.method) {
+                "hasBlePermissions" -> result.success(bleManager.hasBlePermissions())
+                "requestBlePermissions" -> bleManager.requestBlePermissions(result)
+                "scanBlePrinters" -> {
+                    val durationMs = (call.argument<Int>("durationMs") ?: 2800).toLong()
+                    bleManager.scanBlePrinters(durationMs, result)
+                }
+                "stopBleScan" -> {
+                    bleManager.stopBleScan()
+                    result.success(true)
+                }
+                "printPackets" -> {
+                    val address = call.argument<String>("address")
+                    val bytes = call.argument<ByteArray>("bytes")
+                    if (address.isNullOrEmpty() || bytes == null || bytes.isEmpty()) {
+                        result.error("INVALID_ARGS", "Dirección o bytes inválidos para impresión BLE", null)
+                        return@setMethodCallHandler
+                    }
+                    bleManager.printPackets(address, bytes, result)
+                }
+                else -> result.notImplemented()
+            }
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        if (catPrinterBleManager?.onRequestPermissionsResult(requestCode, grantResults) == true) {
+            return
+        }
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
     }
 
     override fun onDestroy() {
         toneGenerator?.release()
         toneGenerator = null
+
+        catPrinterBleManager?.dispose()
+        catPrinterBleManager = null
 
         discoveryReceiver?.let {
             try { unregisterReceiver(it) } catch (_: Exception) {}

@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 import 'package:bodego/data/models/printer_config.dart';
 import 'package:bodego/data/models/sale_ticket.dart';
 import 'package:bodego/data/repositories/printer_repository.dart';
+import 'package:bodego/data/repositories/report_repository.dart';
 import 'package:bodego/presentation/screens/settings/widgets/printer_scanner_modal.dart';
 
 enum PrintProcessState {
@@ -19,16 +20,18 @@ enum PrintProcessState {
 /// 2. Animación física del ticket emergiendo de la ranura de la impresora
 /// 3. Confirmación de éxito o gestión de errores con opción de vincular o reintentar
 class ThermalPrintProgressModal extends StatefulWidget {
-  final SaleTicket ticket;
+  final SaleTicket? ticket;
+  final ZReportTicket? zReport;
   final VoidCallback? onCompleted;
 
   const ThermalPrintProgressModal({
     super.key,
-    required this.ticket,
+    this.ticket,
+    this.zReport,
     this.onCompleted,
-  });
+  }) : assert(ticket != null || zReport != null);
 
-  /// Despliega el modal de progreso de impresión térmica centrado
+  /// Despliega el modal de progreso de impresión térmica centrado para un ticket de venta
   static Future<void> show(
     BuildContext context, {
     required SaleTicket ticket,
@@ -39,6 +42,22 @@ class ThermalPrintProgressModal extends StatefulWidget {
       barrierDismissible: false,
       builder: (ctx) => ThermalPrintProgressModal(
         ticket: ticket,
+        onCompleted: onCompleted,
+      ),
+    );
+  }
+
+  /// Despliega el modal de progreso de impresión para un Cierre de Turno (Ticket Z)
+  static Future<void> showZReport(
+    BuildContext context, {
+    required ZReportTicket zReport,
+    VoidCallback? onCompleted,
+  }) {
+    return showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => ThermalPrintProgressModal(
+        zReport: zReport,
         onCompleted: onCompleted,
       ),
     );
@@ -162,29 +181,37 @@ class _ThermalPrintProgressModalState extends State<ThermalPrintProgressModal>
     }
 
     // Despacha la impresión con trazabilidad de progreso y estado en tiempo real
-    final printResult = await _printerRepo.printSaleTicketDetailed(
-      widget.ticket,
-      config: config,
-      onProgress: (event) {
-        if (!mounted) return;
-        setState(() {
-          _printProgress = event.progress;
-          _paperController.value = event.progress;
-          _statusMessage = event.title;
-          _customSubtitle = event.subtitle;
+    void handleProgress(PrintProgressEvent event) {
+      if (!mounted) return;
+      setState(() {
+        _printProgress = event.progress;
+        _paperController.value = event.progress;
+        _statusMessage = event.title;
+        _customSubtitle = event.subtitle;
 
-          if (event.isPaperEmpty) {
-            _state = PrintProcessState.paperEmpty;
-          } else if (event.hasError) {
-            _state = PrintProcessState.error;
-          } else if (event.isCompleted) {
-            _state = PrintProcessState.success;
-          } else {
-            _state = PrintProcessState.printing;
-          }
-        });
-      },
-    );
+        if (event.isPaperEmpty) {
+          _state = PrintProcessState.paperEmpty;
+        } else if (event.hasError) {
+          _state = PrintProcessState.error;
+        } else if (event.isCompleted) {
+          _state = PrintProcessState.success;
+        } else {
+          _state = PrintProcessState.printing;
+        }
+      });
+    }
+
+    final printResult = widget.zReport != null
+        ? await _printerRepo.printZReportDetailed(
+            widget.zReport!,
+            config: config,
+            onProgress: handleProgress,
+          )
+        : await _printerRepo.printSaleTicketDetailed(
+            widget.ticket!,
+            config: config,
+            onProgress: handleProgress,
+          );
 
     if (!mounted) return;
 
@@ -237,7 +264,9 @@ class _ThermalPrintProgressModalState extends State<ThermalPrintProgressModal>
                         child: Icon(
                           _printerConfig?.isInkjet == true
                               ? Icons.local_printshop_rounded
-                              : Icons.print_rounded,
+                              : (_printerConfig?.isCatPrinter == true
+                                  ? Icons.bluetooth_connected_rounded
+                                  : Icons.print_rounded),
                           color: theme.colorScheme.primary,
                           size: 18,
                         ),
@@ -246,7 +275,9 @@ class _ThermalPrintProgressModalState extends State<ThermalPrintProgressModal>
                       Text(
                         _printerConfig?.isInkjet == true
                             ? 'Impresora Tinta / A4'
-                            : 'Impresión Térmica',
+                            : (_printerConfig?.isCatPrinter == true
+                                ? 'Mini Térmica BLE'
+                                : 'Impresión Térmica'),
                         style: const TextStyle(
                           fontSize: 16,
                           fontWeight: FontWeight.bold,
@@ -264,7 +295,7 @@ class _ThermalPrintProgressModalState extends State<ThermalPrintProgressModal>
                       ),
                     ),
                     child: Text(
-                      widget.ticket.ticketNumber,
+                      widget.ticket?.ticketNumber ?? 'TICKET Z',
                       style: const TextStyle(
                         fontFamily: 'monospace',
                         fontWeight: FontWeight.bold,
@@ -371,7 +402,9 @@ class _ThermalPrintProgressModalState extends State<ThermalPrintProgressModal>
         final name = _printerConfig?.deviceName ?? 'Impresora Térmica';
         return 'Enviado exitosamente a $name';
       case PrintProcessState.noPrinter:
-        return 'Vincula una impresora 58mm o 80mm vía Bluetooth o WiFi.';
+        return _printerConfig?.isCatPrinter == true
+            ? 'Escanea y vincula tu impresora BLE (SC03h / GB01 / GB02 / GT01).'
+            : 'Vincula una impresora 58mm o 80mm vía Bluetooth o WiFi.';
       case PrintProcessState.error:
         return isInkjet
             ? 'Verifica que la impresora esté encendida y conectada a la red WiFi.'
@@ -699,7 +732,10 @@ class _ThermalPrintProgressModalState extends State<ThermalPrintProgressModal>
               ),
               onPressed: () async {
                 Navigator.pop(context);
-                await PrinterScannerModal.show(context);
+                await PrinterScannerModal.show(
+                  context,
+                  initialConnectionType: _printerConfig?.isCatPrinter == true ? 'ble' : null,
+                );
               },
               icon: const Icon(Icons.bluetooth_searching_rounded, size: 18),
               label: const Text('Vincular Impresora Ahora', style: TextStyle(fontWeight: FontWeight.bold)),

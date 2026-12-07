@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:bodego/data/repositories/report_repository.dart';
 import 'package:bodego/presentation/screens/auth/pin_login_screen.dart';
+import 'package:bodego/presentation/screens/pos/widgets/thermal_print_progress_modal.dart';
 import 'package:bodego/presentation/widgets/thermal_receipt_widget.dart';
 
 /// Widget de Comprobante Oficial de Cierre de Turno y Arqueo de Caja (Ticket Z)
@@ -359,19 +360,7 @@ class ZReportModal extends StatelessWidget {
 
   void _handlePrint(BuildContext context) {
     HapticFeedback.mediumImpact();
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(
-        content: Row(
-          children: [
-            Icon(Icons.print_rounded, color: Colors.white, size: 20),
-            SizedBox(width: 10),
-            Text('Imprimiendo Ticket Z de Cierre de Caja...'),
-          ],
-        ),
-        backgroundColor: Colors.blueAccent,
-        duration: Duration(seconds: 2),
-      ),
-    );
+    ThermalPrintProgressModal.showZReport(context, zReport: zReport);
   }
 
   void _handleShare(BuildContext context) {

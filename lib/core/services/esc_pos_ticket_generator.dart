@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:typed_data';
 import 'package:bodego/data/models/business_config.dart';
 import 'package:bodego/data/models/sale_ticket.dart';
+import 'package:bodego/data/repositories/report_repository.dart';
 
 /// Generador de bytes de comandos ESC/POS puros para impresoras térmicas de tickets (58mm y 80mm)
 /// compatible con Bluetooth SPP, TCP WiFi (puerto 9100) y USB OTG.
@@ -227,6 +228,94 @@ class EscPosTicketGenerator {
     }
 
     // 9. Alimentación de papel y corte
+    bytes.addAll(_cmdFeed3Lines);
+    bytes.addAll(_cmdCutPaper);
+
+    return Uint8List.fromList(bytes);
+  }
+
+  /// Genera los bytes ESC/POS completos para un Cierre de Turno (Ticket Z)
+  static Uint8List generateZReportBytes({
+    required ZReportTicket zReport,
+    required BusinessConfig businessConfig,
+    int paperWidthMm = 58,
+  }) {
+    final List<int> bytes = [];
+    final maxChars = paperWidthMm == 80 ? 48 : 32;
+
+    void addText(String text, {bool bold = false, bool center = false, bool doubleHeight = false}) {
+      bytes.addAll(center ? _cmdAlignCenter : _cmdAlignLeft);
+      bytes.addAll(doubleHeight ? _cmdSizeDoubleHeight : _cmdSizeNormal);
+      bytes.addAll(bold ? _cmdBoldOn : _cmdBoldOff);
+      bytes.addAll(latin1.encode('$text\n'));
+    }
+
+    void addDivider() {
+      bytes.addAll(_cmdAlignLeft);
+      bytes.addAll(_cmdBoldOff);
+      bytes.addAll(_cmdSizeNormal);
+      bytes.addAll(latin1.encode('${'-' * maxChars}\n'));
+    }
+
+    void addKeyValue(String key, String value, {bool bold = false}) {
+      bytes.addAll(_cmdAlignLeft);
+      bytes.addAll(bold ? _cmdBoldOn : _cmdBoldOff);
+      bytes.addAll(_cmdSizeNormal);
+      final space = maxChars - key.length - value.length;
+      if (space > 0) {
+        bytes.addAll(latin1.encode('$key${' ' * space}$value\n'));
+      } else {
+        bytes.addAll(latin1.encode('$key $value\n'));
+      }
+    }
+
+    bytes.addAll(_cmdInit);
+    addText(zReport.businessName.toUpperCase(), bold: true, center: true, doubleHeight: true);
+    addText('CIERRE DE TURNO / TICKET Z', bold: true, center: true);
+    addDivider();
+
+    final dt = zReport.closureDate;
+    final dateStr =
+        '${dt.day.toString().padLeft(2, '0')}/${dt.month.toString().padLeft(2, '0')}/${dt.year} ${dt.hour.toString().padLeft(2, '0')}:${dt.minute.toString().padLeft(2, '0')}';
+    addKeyValue('EMISION:', dateStr);
+    addKeyValue('CAJERO:', zReport.cashierName);
+    addDivider();
+
+    addText('--- RESUMEN DE VENTAS ---', bold: true, center: true);
+    addKeyValue('Efectivo:', 'S/ ${zReport.cashSales.toStringAsFixed(2)}');
+    addKeyValue('Fiado:', 'S/ ${zReport.creditSales.toStringAsFixed(2)}');
+    addKeyValue('TOTAL VENDIDO:', 'S/ ${zReport.totalSales.toStringAsFixed(2)}', bold: true);
+    addKeyValue('Comprobantes:', '${zReport.transactionCount}');
+    final itemsStr = zReport.itemsSoldCount % 1 == 0
+        ? '${zReport.itemsSoldCount.toInt()}'
+        : zReport.itemsSoldCount.toStringAsFixed(2);
+    addKeyValue('Productos:', '$itemsStr items');
+    addDivider();
+
+    addText('--- ARQUEO DE EFECTIVO ---', bold: true, center: true);
+    addKeyValue('Fondo Inicial:', 'S/ ${zReport.initialCash.toStringAsFixed(2)}');
+    addKeyValue('(+) Efectivo:', '+ S/ ${zReport.cashSales.toStringAsFixed(2)}');
+    addKeyValue('ESPERADO:', 'S/ ${zReport.expectedCash.toStringAsFixed(2)}', bold: true);
+    addKeyValue('CONTADO:', 'S/ ${zReport.countedCash.toStringAsFixed(2)}', bold: true);
+    addDivider();
+
+    final diff = zReport.difference;
+    final statusLabel = diff.abs() < 0.01
+        ? 'CUADRE EXACTO:'
+        : (diff > 0 ? 'SOBRANTE:' : 'FALTANTE:');
+    addKeyValue(statusLabel, 'S/ ${diff.abs().toStringAsFixed(2)}', bold: true);
+    addDivider();
+
+    addText('', center: true);
+    addText('________________________', center: true);
+    addText('Firma: ${zReport.cashierName}', center: true);
+    addDivider();
+    addText('FIN DE TURNO - BODEGO POS', bold: true, center: true);
+
+    if (businessConfig.showEddamCoreBranding) {
+      addText('Tecnologia impulsada por EddamCore', center: true);
+    }
+
     bytes.addAll(_cmdFeed3Lines);
     bytes.addAll(_cmdCutPaper);
 

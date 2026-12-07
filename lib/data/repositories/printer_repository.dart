@@ -1,8 +1,11 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
+import 'package:bodego/core/services/cat_printer_bitmap_renderer.dart';
+import 'package:bodego/core/services/cat_printer_protocol.dart';
 import 'package:bodego/core/services/esc_pos_ticket_generator.dart';
 import 'package:bodego/core/services/html_receipt_generator.dart';
 import 'package:bodego/core/services/ipp_client.dart';
@@ -11,6 +14,7 @@ import 'package:bodego/data/models/business_config.dart';
 import 'package:bodego/data/models/printer_config.dart';
 import 'package:bodego/data/models/sale_ticket.dart';
 import 'package:bodego/data/repositories/business_config_repository.dart';
+import 'package:bodego/data/repositories/report_repository.dart';
 
 /// Fases de ciclo de vida de un trabajo de impresión
 enum PrintPhase {
@@ -59,6 +63,8 @@ class PrinterRepository {
   static const MethodChannel _nativePrinterChannel = MethodChannel('com.eddamcore.bodego/native_printer');
   static const MethodChannel _bluetoothChannel = MethodChannel('com.eddamcore.bodego/bluetooth_pos');
   static const MethodChannel _usbChannel = MethodChannel('com.eddamcore.bodego/usb_pos');
+  static const MethodChannel _catBleChannel = MethodChannel('com.eddamcore.bodego/cat_printer_ble');
+  static const EventChannel _catBleEventChannel = EventChannel('com.eddamcore.bodego/cat_printer_events');
 
   factory PrinterRepository() => _instance;
   PrinterRepository._internal();
@@ -119,7 +125,17 @@ class PrinterRepository {
   /// Vincula y conecta una impresora descubierta
   Future<PrinterConfig> connectPrinter(DiscoveredPrinter printer) async {
     final current = await getConfig();
+    final String nextPrinterType;
+    if (printer.type == 'ble' || printer.isCatPrinter) {
+      nextPrinterType = 'cat_printer';
+    } else if (current.isCatPrinter && printer.type != 'ble') {
+      nextPrinterType = 'thermal';
+    } else {
+      nextPrinterType = current.printerType;
+    }
+
     final updated = current.copyWith(
+      printerType: nextPrinterType,
       deviceName: printer.name,
       deviceAddress: printer.address,
       connectionType: printer.type,
@@ -157,12 +173,187 @@ class PrinterRepository {
 
   /// Escanea y lista impresoras reales según el tipo de conexión seleccionado
   Future<List<DiscoveredPrinter>> scanPrinters({String connectionType = 'bluetooth'}) async {
-    if (connectionType == 'bluetooth') {
+    if (connectionType == 'ble') {
+      return await scanBleCatPrinters();
+    } else if (connectionType == 'bluetooth') {
       return await _scanRealBluetoothPrinters();
     } else if (connectionType == 'usb') {
       return await _scanRealUsbPrinters();
     } else {
       return await _scanWifiPrinters();
+    }
+  }
+
+  // ==========================================
+  // BLE REAL (CAT PRINTER: SC03h, GB01, GB02, GT01)
+  // ==========================================
+
+  /// Verifica si la app cuenta con permisos BLE en Android
+  Future<bool> hasBlePermissions() async {
+    try {
+      return await _catBleChannel.invokeMethod<bool>('hasBlePermissions') ?? false;
+    } catch (e) {
+      debugPrint('Error consultando permisos BLE: $e');
+      return false;
+    }
+  }
+
+  /// Solicita permisos BLE en tiempo de ejecución en Android
+  Future<bool> requestBlePermissions() async {
+    try {
+      return await _catBleChannel.invokeMethod<bool>('requestBlePermissions') ?? false;
+    } catch (e) {
+      debugPrint('Error solicitando permisos BLE: $e');
+      return false;
+    }
+  }
+
+  /// Escanea impresoras BLE cercanas compatibles con protocolo Cat Printer (0xAE30 / 0x5178)
+  Future<List<DiscoveredPrinter>> scanBleCatPrinters({int durationMs = 2800}) async {
+    final List<DiscoveredPrinter> printers = [];
+    try {
+      final hasPerms = await hasBlePermissions();
+      if (!hasPerms) {
+        final granted = await requestBlePermissions();
+        if (!granted) return printers;
+      }
+
+      final bleRaw = await _catBleChannel.invokeListMethod<Map<dynamic, dynamic>>(
+        'scanBlePrinters',
+        {'durationMs': durationMs},
+      );
+      if (bleRaw != null) {
+        for (final item in bleRaw) {
+          final addr = item['address'] as String? ?? '';
+          if (addr.isEmpty) continue;
+          printers.add(
+            DiscoveredPrinter(
+              id: addr,
+              name: item['name'] as String? ?? 'Cat Printer BLE',
+              address: addr,
+              type: 'ble',
+              rssi: (item['rssi'] as int?) ?? -60,
+              paperWidth: (item['paperWidth'] as int?) ?? 58,
+              isPaired: (item['isPaired'] as bool?) ?? false,
+              isCatPrinter: (item['isCatPrinter'] as bool?) ?? false,
+            ),
+          );
+        }
+      }
+    } catch (e) {
+      debugPrint('Error durante escaneo BLE Cat Printer: $e');
+    }
+    return printers;
+  }
+
+  /// Detiene cualquier escaneo BLE activo
+  Future<void> stopBleScan() async {
+    try {
+      await _catBleChannel.invokeMethod('stopBleScan');
+    } catch (_) {}
+  }
+
+  /// Transmite tramas binarias `0x5178` por GATT BLE a `0xAE01` con telemetría real
+  Future<({bool success, bool isPaperEmpty, String message})> printCatPrinterStream({
+    required String address,
+    required Uint8List streamBytes,
+    required String deviceName,
+    PrintProgressCallback? onProgress,
+  }) async {
+    StreamSubscription<dynamic>? eventSub;
+    bool paperEmpty = false;
+
+    try {
+      final hasPerms = await hasBlePermissions();
+      if (!hasPerms) {
+        final granted = await requestBlePermissions();
+        if (!granted) {
+          return (
+            success: false,
+            isPaperEmpty: false,
+            message: 'Permiso de Bluetooth BLE requerido para imprimir',
+          );
+        }
+      }
+
+      eventSub = _catBleEventChannel.receiveBroadcastStream().listen((raw) {
+        if (raw is! Map) return;
+        final type = raw['type'] as String? ?? '';
+        final phase = raw['phase'] as String? ?? '';
+        final progress = (raw['progress'] as num?)?.toDouble() ?? 0.1;
+
+        if (type == 'error' && phase == 'paperEmpty') {
+          paperEmpty = true;
+          onProgress?.call(PrintProgressEvent(
+            phase: PrintPhase.paperEmpty,
+            progress: progress,
+            title: '¡Sin papel térmico o tapa abierta!',
+            subtitle: 'Verifica el rollo de 57/58mm en $deviceName',
+            isPaperEmpty: true,
+          ));
+          return;
+        }
+
+        if (phase == 'connecting' || phase == 'discovering') {
+          onProgress?.call(PrintProgressEvent(
+            phase: PrintPhase.connecting,
+            progress: progress,
+            title: 'Conectando por BLE con $deviceName...',
+            subtitle: phase == 'discovering'
+                ? 'Descubriendo servicio GATT 0xAE30...'
+                : 'Estableciendo enlace Bluetooth Low Energy...',
+          ));
+        } else if (phase == 'transmitting' || phase == 'processing') {
+          final pct = (progress * 100).toInt();
+          onProgress?.call(PrintProgressEvent(
+            phase: PrintPhase.processing,
+            progress: progress,
+            title: 'Imprimiendo mapa de bits ($pct%)...',
+            subtitle: 'Enviando líneas 384 px a $deviceName...',
+          ));
+        } else if (phase == 'ejecting') {
+          onProgress?.call(PrintProgressEvent(
+            phase: PrintPhase.ejecting,
+            progress: progress,
+            title: 'Avanzando papel para corte...',
+            subtitle: 'Finalizando impresión en $deviceName',
+          ));
+        }
+      });
+
+      final ok = await _catBleChannel.invokeMethod<bool>('printPackets', {
+        'address': address,
+        'bytes': streamBytes,
+      });
+
+      if (ok == true) {
+        return (
+          success: true,
+          isPaperEmpty: false,
+          message: '¡Comprobante impreso en $deviceName!',
+        );
+      }
+
+      return (
+        success: false,
+        isPaperEmpty: paperEmpty,
+        message: 'No se pudo completar la transmisión BLE',
+      );
+    } on PlatformException catch (e) {
+      final isPaper = e.code == 'PAPER_EMPTY' || paperEmpty;
+      return (
+        success: false,
+        isPaperEmpty: isPaper,
+        message: e.message ?? 'Error BLE al imprimir en $deviceName',
+      );
+    } catch (e) {
+      return (
+        success: false,
+        isPaperEmpty: paperEmpty,
+        message: 'Error inesperado BLE: $e',
+      );
+    } finally {
+      await eventSub?.cancel();
     }
   }
 
@@ -434,6 +625,48 @@ class PrinterRepository {
       );
     }
 
+    if (config.isCatPrinter) {
+      if (config.deviceAddress.isEmpty) return false;
+      final bConfig = await BusinessConfigRepository().getConfig();
+      final testTicket = SaleTicket(
+        id: 'TKT_TEST_CAT',
+        ticketNumber: 'TKT-TEST',
+        date: DateTime.now(),
+        total: 15.00,
+        subtotal: 15.00,
+        discount: 0.0,
+        isCredit: false,
+        cashierName: 'Prueba BLE',
+        businessName: bConfig.businessName,
+        items: [
+          SaleTicketItem(
+            productId: 101,
+            name: 'Ticket de Prueba Cat Printer',
+            quantity: 1,
+            unitPrice: 15.00,
+            subtotal: 15.00,
+          ),
+        ],
+      );
+
+      final rows = await CatPrinterBitmapRenderer.renderSaleTicketToRows(
+        ticket: testTicket,
+        businessConfig: bConfig,
+      );
+      final streamBytes = CatPrinterProtocol.encodeMonochromeRowsToPrintStream(
+        rows: rows,
+        energy: CatPrinterProtocol.parseEnergy(config.catPrinterEnergy),
+        feedStepsAfter: config.catPrinterFeedLines,
+      );
+
+      final res = await printCatPrinterStream(
+        address: config.deviceAddress,
+        streamBytes: streamBytes,
+        deviceName: config.deviceName,
+      );
+      return res.success;
+    }
+
     // Modo Térmica POS REAL
     final bConfig = await BusinessConfigRepository().getConfig();
     final testTicket = SaleTicket(
@@ -501,6 +734,83 @@ class PrinterRepository {
     PrintProgressCallback? onProgress,
   }) async {
     final activeConfig = config ?? await getConfig();
+
+    if (activeConfig.isCatPrinter) {
+      if (!activeConfig.isConnected || activeConfig.deviceAddress.isEmpty) {
+        onProgress?.call(const PrintProgressEvent(
+          phase: PrintPhase.error,
+          progress: 0.0,
+          title: 'No hay Cat Printer vinculada',
+          subtitle: 'Escanea y conecta tu impresora BLE en Configuración',
+          hasError: true,
+        ));
+        return (
+          success: false,
+          usedDirectIpp: false,
+          message: 'No hay impresora BLE vinculada',
+        );
+      }
+
+      final bConfig = businessConfig ?? await BusinessConfigRepository().getConfig();
+      onProgress?.call(PrintProgressEvent(
+        phase: PrintPhase.connecting,
+        progress: 0.04,
+        title: 'Generando mapa de bits 384 px...',
+        subtitle: 'Preparando comprobante para ${activeConfig.deviceName}...',
+      ));
+
+      final rows = await CatPrinterBitmapRenderer.renderSaleTicketToRows(
+        ticket: ticket,
+        businessConfig: bConfig,
+      );
+      final streamBytes = CatPrinterProtocol.encodeMonochromeRowsToPrintStream(
+        rows: rows,
+        energy: CatPrinterProtocol.parseEnergy(activeConfig.catPrinterEnergy),
+        feedStepsAfter: activeConfig.catPrinterFeedLines,
+      );
+
+      final copies = activeConfig.numberOfCopies.clamp(1, 2);
+      for (int c = 0; c < copies; c++) {
+        if (c > 0) {
+          await Future.delayed(const Duration(milliseconds: 600));
+        }
+        final res = await printCatPrinterStream(
+          address: activeConfig.deviceAddress,
+          streamBytes: streamBytes,
+          deviceName: activeConfig.deviceName,
+          onProgress: onProgress,
+        );
+        if (!res.success) {
+          onProgress?.call(PrintProgressEvent(
+            phase: res.isPaperEmpty ? PrintPhase.paperEmpty : PrintPhase.error,
+            progress: 0.0,
+            title: res.isPaperEmpty ? '¡Impresora sin papel!' : 'Error de impresión BLE',
+            subtitle: res.message,
+            hasError: !res.isPaperEmpty,
+            isPaperEmpty: res.isPaperEmpty,
+          ));
+          return (
+            success: false,
+            usedDirectIpp: false,
+            message: res.message,
+          );
+        }
+      }
+
+      onProgress?.call(PrintProgressEvent(
+        phase: PrintPhase.completed,
+        progress: 1.0,
+        title: '¡Comprobante impreso con éxito!',
+        subtitle: 'Impreso vía BLE en ${activeConfig.deviceName}',
+        isCompleted: true,
+      ));
+
+      return (
+        success: true,
+        usedDirectIpp: false,
+        message: '¡Comprobante impreso con éxito!',
+      );
+    }
 
     if (activeConfig.isInkjet) {
       final bConfig = businessConfig ?? await BusinessConfigRepository().getConfig();
@@ -876,5 +1186,238 @@ class PrinterRepository {
       usedDirectIpp: false,
       message: '¡Comprobante impreso con éxito!',
     );
+  }
+
+  /// Imprime un Cierre de Turno (Ticket Z) según la tecnología configurada
+  Future<bool> printZReport(
+    ZReportTicket zReport, {
+    PrinterConfig? config,
+    BusinessConfig? businessConfig,
+  }) async {
+    final res = await printZReportDetailed(
+      zReport,
+      config: config,
+      businessConfig: businessConfig,
+    );
+    return res.success;
+  }
+
+  /// Imprime un Cierre de Turno (Ticket Z) con telemetría de progreso en tiempo real
+  /// compatible con Cat Printer BLE, Térmica POS (ESC/POS) e Inyección de Tinta (IPP / Android Print).
+  Future<({bool success, bool usedDirectIpp, String message})> printZReportDetailed(
+    ZReportTicket zReport, {
+    PrinterConfig? config,
+    BusinessConfig? businessConfig,
+    PrintProgressCallback? onProgress,
+  }) async {
+    final activeConfig = config ?? await getConfig();
+    final bConfig = businessConfig ?? await BusinessConfigRepository().getConfig();
+
+    // 1. Mini Térmica BLE (Cat Printer: mapa de bits 384 px)
+    if (activeConfig.isCatPrinter) {
+      if (!activeConfig.isConnected || activeConfig.deviceAddress.isEmpty) {
+        onProgress?.call(const PrintProgressEvent(
+          phase: PrintPhase.error,
+          progress: 0.0,
+          title: 'No hay Cat Printer vinculada',
+          subtitle: 'Vincula tu impresora BLE en Configuración',
+          hasError: true,
+        ));
+        return (success: false, usedDirectIpp: false, message: 'No hay impresora BLE vinculada');
+      }
+
+      onProgress?.call(PrintProgressEvent(
+        phase: PrintPhase.connecting,
+        progress: 0.05,
+        title: 'Generando Ticket Z (384 px)...',
+        subtitle: 'Renderizando cierre para ${activeConfig.deviceName}...',
+      ));
+
+      final rows = await CatPrinterBitmapRenderer.renderZReportToRows(
+        zReport: zReport,
+        businessConfig: bConfig,
+      );
+      final streamBytes = CatPrinterProtocol.encodeMonochromeRowsToPrintStream(
+        rows: rows,
+        energy: CatPrinterProtocol.parseEnergy(activeConfig.catPrinterEnergy),
+        feedStepsAfter: activeConfig.catPrinterFeedLines,
+      );
+
+      final res = await printCatPrinterStream(
+        address: activeConfig.deviceAddress,
+        streamBytes: streamBytes,
+        deviceName: activeConfig.deviceName,
+        onProgress: onProgress,
+      );
+
+      if (!res.success) {
+        onProgress?.call(PrintProgressEvent(
+          phase: res.isPaperEmpty ? PrintPhase.paperEmpty : PrintPhase.error,
+          progress: 0.0,
+          title: res.isPaperEmpty ? '¡Impresora sin papel!' : 'Error al imprimir Ticket Z',
+          subtitle: res.message,
+          hasError: !res.isPaperEmpty,
+          isPaperEmpty: res.isPaperEmpty,
+        ));
+        return (success: false, usedDirectIpp: false, message: res.message);
+      }
+
+      onProgress?.call(PrintProgressEvent(
+        phase: PrintPhase.completed,
+        progress: 1.0,
+        title: '¡Ticket Z impreso con éxito!',
+        subtitle: 'Cierre de caja emitido en ${activeConfig.deviceName}',
+        isCompleted: true,
+      ));
+      return (success: true, usedDirectIpp: false, message: '¡Ticket Z impreso con éxito!');
+    }
+
+    // 2. Inyección de Tinta / A4 (IPP Directo o Android Print)
+    if (activeConfig.isInkjet) {
+      final printerModel = activeConfig.inkjetPrinterModel.isNotEmpty
+          ? activeConfig.inkjetPrinterModel
+          : 'Impresora Wi-Fi';
+
+      if (activeConfig.isDirectIpp && activeConfig.inkjetPrinterIp.isNotEmpty) {
+        try {
+          onProgress?.call(PrintProgressEvent(
+            phase: PrintPhase.connecting,
+            progress: 0.08,
+            title: 'Conectando con $printerModel...',
+            subtitle: 'Preparando Ticket Z en PWG-Raster...',
+          ));
+
+          final pwgBytes = await TicketCanvasRenderer.renderZReportToPwg(
+            zReport: zReport,
+            businessConfig: bConfig,
+            printerConfig: activeConfig,
+          );
+
+          onProgress?.call(PrintProgressEvent(
+            phase: PrintPhase.transmitting,
+            progress: 0.30,
+            title: 'Enviando Ticket Z a $printerModel...',
+            subtitle: 'Imprimiendo por red IPP (0 ventanas)...',
+          ));
+
+          final result = await IppClient.printDirect(
+            printerIp: activeConfig.inkjetPrinterIp,
+            printerPort: activeConfig.inkjetPrinterPort,
+            documentBytes: pwgBytes,
+            documentFormat: 'image/pwg-raster',
+            jobName: 'Ticket_Z_BodeGo',
+          );
+
+          if (result.success) {
+            onProgress?.call(PrintProgressEvent(
+              phase: PrintPhase.completed,
+              progress: 1.0,
+              title: '¡Ticket Z impreso con éxito!',
+              subtitle: 'Impreso directamente por red en $printerModel',
+              isCompleted: true,
+            ));
+            return (success: true, usedDirectIpp: true, message: '¡Ticket Z impreso con éxito!');
+          }
+        } catch (e) {
+          debugPrint('Error IPP imprimiendo Ticket Z: $e');
+        }
+      }
+
+      onProgress?.call(const PrintProgressEvent(
+        phase: PrintPhase.processing,
+        progress: 0.50,
+        title: 'Abriendo servicio de impresión...',
+        subtitle: 'Despachando Ticket Z al servicio Android Print...',
+      ));
+
+      final html = HtmlReceiptGenerator.generateZReportHtml(
+        zReport: zReport,
+        businessConfig: bConfig,
+        printerConfig: activeConfig,
+      );
+      final ok = await printNativeHtml(
+        html: html,
+        jobName: 'Ticket_Z_BodeGo',
+        paperFormat: activeConfig.inkjetPaperFormat,
+      );
+
+      onProgress?.call(PrintProgressEvent(
+        phase: ok ? PrintPhase.completed : PrintPhase.error,
+        progress: ok ? 1.0 : 0.0,
+        title: ok ? '¡Ticket Z enviado!' : 'Error al imprimir Ticket Z',
+        subtitle: ok ? 'Despachado al servicio de impresión' : 'No se pudo abrir Android Print',
+        isCompleted: ok,
+        hasError: !ok,
+      ));
+      return (success: ok, usedDirectIpp: false, message: ok ? '¡Ticket Z enviado!' : 'Error al imprimir Ticket Z');
+    }
+
+    // 3. Térmica POS estándar (ESC/POS por Bluetooth SPP o WiFi 9100)
+    if (!activeConfig.isConnected) {
+      onProgress?.call(const PrintProgressEvent(
+        phase: PrintPhase.error,
+        progress: 0.0,
+        title: 'No hay impresora vinculada',
+        subtitle: 'Vincula una impresora térmica en Configuración',
+        hasError: true,
+      ));
+      return (success: false, usedDirectIpp: false, message: 'No hay impresora térmica vinculada');
+    }
+
+    final escPosBytes = EscPosTicketGenerator.generateZReportBytes(
+      zReport: zReport,
+      businessConfig: bConfig,
+      paperWidthMm: activeConfig.paperWidthMm,
+    );
+
+    if (activeConfig.connectionType == 'bluetooth' && activeConfig.deviceAddress.isNotEmpty) {
+      onProgress?.call(PrintProgressEvent(
+        phase: PrintPhase.processing,
+        progress: 0.45,
+        title: 'Imprimiendo Ticket Z...',
+        subtitle: 'Enviando cierre por Bluetooth a ${activeConfig.deviceName}...',
+      ));
+      final ok = await printBluetoothEscPos(activeConfig.deviceAddress, escPosBytes);
+      if (!ok) {
+        onProgress?.call(const PrintProgressEvent(
+          phase: PrintPhase.error,
+          progress: 0.0,
+          title: 'Error de transmisión Bluetooth',
+          subtitle: 'No se pudo enviar el Ticket Z a la ticketera',
+          hasError: true,
+        ));
+        return (success: false, usedDirectIpp: false, message: 'Error de transmisión Bluetooth');
+      }
+    } else if (activeConfig.connectionType == 'wifi' && activeConfig.deviceAddress.isNotEmpty) {
+      onProgress?.call(PrintProgressEvent(
+        phase: PrintPhase.processing,
+        progress: 0.45,
+        title: 'Imprimiendo Ticket Z...',
+        subtitle: 'Enviando cierre por Wi-Fi a ${activeConfig.deviceAddress}...',
+      ));
+      final parts = activeConfig.deviceAddress.split(':');
+      final ip = parts[0];
+      final port = parts.length > 1 ? int.tryParse(parts[1]) ?? 9100 : 9100;
+      final ok = await printWifiEscPos(ip, port, escPosBytes);
+      if (!ok) {
+        onProgress?.call(const PrintProgressEvent(
+          phase: PrintPhase.error,
+          progress: 0.0,
+          title: 'Error de transmisión Wi-Fi',
+          subtitle: 'No se pudo conectar al puerto RAW 9100',
+          hasError: true,
+        ));
+        return (success: false, usedDirectIpp: false, message: 'Error al transmitir por Wi-Fi');
+      }
+    }
+
+    onProgress?.call(PrintProgressEvent(
+      phase: PrintPhase.completed,
+      progress: 1.0,
+      title: '¡Ticket Z impreso con éxito!',
+      subtitle: 'Cierre emitido en ${activeConfig.deviceName}',
+      isCompleted: true,
+    ));
+    return (success: true, usedDirectIpp: false, message: '¡Ticket Z impreso con éxito!');
   }
 }
